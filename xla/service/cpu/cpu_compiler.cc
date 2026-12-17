@@ -1501,6 +1501,14 @@ CpuCompiler::CompileCpuExecutable(std::unique_ptr<HloModule> module,
 
   std::unique_ptr<LlvmMultipleModuleCompiler> llvm_module_compiler;
 
+  std::optional<CompilationResultProto::SanitizerOptions> sanitizer_options;
+  if (ir_compiler->options().msan_enabled) {
+    sanitizer_options.emplace();
+    sanitizer_options->set_msan_enabled(true);
+    sanitizer_options->set_msan_track_origins(
+        ir_compiler->options().msan_track_origins);
+  }
+
   // We don't want to JIT in AOT compilation mode.
   if (!is_aot_compilation) {
     // Options for orchestrating the JIT compilation process.
@@ -1669,6 +1677,11 @@ CpuCompiler::CompileCpuExecutable(std::unique_ptr<HloModule> module,
         return std::move(*llvm_module_compiler).Compile(compiled_symbols);
       }));
 
+  if (function_library != nullptr) {
+    function_library->set_is_msan_instrumented(
+        sanitizer_options.has_value() && sanitizer_options->msan_enabled());
+  }
+
   // Create constant allocations from the buffer assignment.
   ABSL_ASSIGN_OR_RETURN(std::vector<ConstantAllocation> constants,
                         CreateConstantAllocations(*assignment));
@@ -1703,6 +1716,10 @@ CpuCompiler::CompileCpuExecutable(std::unique_ptr<HloModule> module,
   // export them to AOT compilation result.
   cpu_executable->set_symbol_type_id_to_function_type_id(
       symbol_type_id_to_function_type_id);
+
+  if (sanitizer_options.has_value()) {
+    cpu_executable->set_sanitizer_options(std::move(*sanitizer_options));
+  }
 
   if (embed_ir_in_executable) {
     cpu_executable->set_ir_module_string(ir_module_string);
@@ -1806,6 +1823,12 @@ CpuCompiler::CompileAheadOfTime(std::unique_ptr<HloModule> hlo_module,
   }
   const CpuAotCompilationOptions& options =
       static_cast<const CpuAotCompilationOptions&>(aot_options);
+  if (options.sanitize_memory_track_origins() < 0 ||
+      options.sanitize_memory_track_origins() > 2) {
+    return InvalidArgument(
+        "sanitize_memory_track_origins must be 0, 1 or 2; got %d",
+        options.sanitize_memory_track_origins());
+  }
   // Like the JIT path, let callers cross-compile without initializing the LLVM
   // targets themselves.
   IrCompiler::InitializeTargets();
@@ -1965,7 +1988,8 @@ CpuCompiler::CompileAheadOfTimeThunks(
       cpu_executable->get_compiled_symbols_proto(), thunk_sequence,
       std::move(*cpu_executable).consume_function_library(),
       cpu_executable->target_machine_options().ToProto(),
-      target_machine->createDataLayout().getStringRepresentation());
+      target_machine->createDataLayout().getStringRepresentation(),
+      cpu_executable->sanitizer_options());
 }
 
 se::Platform::Id CpuCompiler::PlatformId() const {
@@ -2011,7 +2035,7 @@ absl::StatusOr<std::unique_ptr<CompiledModule>> CpuCompiler::Export(
       std::move(compiled_symbols_proto), *thunk_sequence,
       std::move(function_library),
       cpu_executable->target_machine_options().ToProto(),
-      cpu_executable->data_layout());
+      cpu_executable->data_layout(), cpu_executable->sanitizer_options());
 }
 
 absl::StatusOr<std::unique_ptr<CompiledModule>>
