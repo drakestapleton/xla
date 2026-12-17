@@ -2243,5 +2243,32 @@ TEST_F(TilingSpaceTest,
   EXPECT_THAT(candidate_tilings, Not(Contains(ElementsAre(4, 2, 1, 1))));
   EXPECT_THAT(candidate_tilings, Not(Contains(ElementsAre(2, 4, 8, 2))));
 }
+
+TEST_F(TilingSpaceTest, MultiTileRTVarsClone) {
+  HloInstruction* root = ParseAndGetRoot(R"hlo(
+    HloModule m
+    ENTRY e {
+      p0 = f32[16] parameter(0)
+      ROOT neg = f32[16] negate(p0)
+    }
+  )hlo");
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
+  ASSERT_OK_AND_ASSIGN(auto space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+
+  space->AppendRTVar(root, /*operand_id=*/0, root->operand(0),
+                     /*upper_bound=*/10, /*index_vector_dim=*/1);
+
+  EXPECT_EQ(space->num_rt_vars(), 1);
+  auto rt_info = space->GetRTVarInfo(*root, /*operand_id=*/0);
+  ASSERT_TRUE(rt_info.has_value());
+  EXPECT_TRUE((*rt_info)->is_index_tensor());
+
+  std::unique_ptr<TilingSpace> cloned = space->Clone();
+  auto cloned_rt = cloned->GetRTVarInfo(*root, /*operand_id=*/0);
+  ASSERT_TRUE(cloned_rt.has_value());
+  EXPECT_TRUE((*cloned_rt)->is_index_tensor());
+}
+
 }  // namespace
 }  // namespace xla

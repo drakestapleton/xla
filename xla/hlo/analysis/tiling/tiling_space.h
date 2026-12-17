@@ -144,6 +144,16 @@ class TilingSpace {
     Interval bounds;
     // HLO instruction that defines the runtime variable.
     const HloInstruction* hlo;
+    // For multi-tile index RTVars (gather `start_indices` or scatter
+    // `scatter_indices`), the `index_vector_dim` of the indices tensor.
+    // `std::nullopt` for scalar or non-multi-tile RTVars (e.g. dynamic-slice,
+    // ragged-dot).
+    std::optional<int64_t> index_vector_dim;
+
+    // Returns true if this RTVar represents a non-degenerate tensor of indices
+    // (i.e. has an `index_vector_dim` and at least one non-index-vector
+    // dimension).
+    bool is_index_tensor() const;
   };
 
   static absl::StatusOr<std::unique_ptr<TilingSpace>> Create(
@@ -247,7 +257,8 @@ class TilingSpace {
   // `rt_var` is the HLO instruction whose value is the runtime variable.
   // `upper_bound` is a compile-time upper bound on the variable's value.
   void AppendRTVar(const HloInstruction* hlo, int64_t operand_id,
-                   const HloInstruction* rt_var, int64_t upper_bound);
+                   const HloInstruction* rt_var, int64_t upper_bound,
+                   std::optional<int64_t> index_vector_dim = std::nullopt);
 
   bool IsSymbolic() const { return is_symbolic_; }
 

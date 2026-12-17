@@ -200,6 +200,18 @@ std::string TilingSpace::DimensionInfo::ToString() const {
   return ss.str();
 }
 
+bool TilingSpace::RTVarInfo::is_index_tensor() const {
+  if (!index_vector_dim.has_value()) {
+    return false;
+  }
+  if (hlo == nullptr) {
+    return true;
+  }
+  int64_t rank = hlo->shape().dimensions().size();
+  int64_t num_index_dims = rank - (*index_vector_dim < rank ? 1 : 0);
+  return num_index_dims > 0;
+}
+
 void TilingSpace::AppendDimension(const HloInstruction* hlo,
                                   int64_t dim_position, int64_t dim_size,
                                   DimensionSemantics dim_type) {
@@ -209,12 +221,13 @@ void TilingSpace::AppendDimension(const HloInstruction* hlo,
 }
 
 void TilingSpace::AppendRTVar(const HloInstruction* hlo, int64_t operand_id,
-                              const HloInstruction* rt_var,
-                              int64_t upper_bound) {
+                              const HloInstruction* rt_var, int64_t upper_bound,
+                              std::optional<int64_t> index_vector_dim) {
   rt_vars_.push_back(RTVarInfo{
       static_cast<int64_t>(rt_vars_.size()),
       Interval{0, upper_bound},
       rt_var,
+      index_vector_dim,
   });
   hlo_to_rt_var_[std::make_pair(hlo, operand_id)] = &rt_vars_.back();
 }
