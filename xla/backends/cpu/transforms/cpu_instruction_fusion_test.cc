@@ -31,6 +31,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "absl/strings/substitute.h"
 #include "absl/types/span.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -391,6 +392,101 @@ TEST_F(OpcodeFusionTest, Broadcast_Negate) {
       module.get(),
       {HloOpcode::kNegate, HloOpcode::kBroadcast, HloOpcode::kParameter});
 }
+
+class TrigonometricOpcodeFusionTest
+    : public OpcodeFusionTest,
+      public ::testing::WithParamInterface<HloOpcode> {};
+
+TEST_P(TrigonometricOpcodeFusionTest, NotFusedIntoBroadcastOfItsResult) {
+  constexpr absl::string_view kModuleTemplate = R"(
+HloModule module
+
+ENTRY main {
+  %x = f32[64] parameter(0)
+  %a = f32[8,64] parameter(1)
+  %trig = f32[64] $0(%x)
+  %broadcast = f32[8,64] broadcast(%trig), dimensions={1}
+  ROOT %multiply = f32[8,64] multiply(%broadcast, %a)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnVerifiedModule(absl::Substitute(
+                           kModuleTemplate, HloOpcodeString(GetParam()))));
+
+  RunFusionAndCheckOpcodesWereFused(
+      module.get(), {HloOpcode::kMultiply, HloOpcode::kBroadcast,
+                     HloOpcode::kParameter, HloOpcode::kParameter});
+}
+
+TEST_P(TrigonometricOpcodeFusionTest, ScalarFusedIntoBroadcastOfItsResult) {
+  constexpr absl::string_view kModuleTemplate = R"(
+HloModule module
+
+ENTRY main {
+  %x = f32[] parameter(0)
+  %a = f32[8,64] parameter(1)
+  %trig = f32[] $0(%x)
+  %broadcast = f32[8,64] broadcast(%trig), dimensions={}
+  ROOT %multiply = f32[8,64] multiply(%broadcast, %a)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnVerifiedModule(absl::Substitute(
+                           kModuleTemplate, HloOpcodeString(GetParam()))));
+
+  RunFusionAndCheckOpcodesWereFused(
+      module.get(), {HloOpcode::kMultiply, HloOpcode::kBroadcast, GetParam(),
+                     HloOpcode::kParameter, HloOpcode::kParameter});
+}
+
+TEST_P(TrigonometricOpcodeFusionTest,
+       EffectiveScalarFusedIntoBroadcastOfItsResult) {
+  constexpr absl::string_view kModuleTemplate = R"(
+HloModule module
+
+ENTRY main {
+  %x = f32[1] parameter(0)
+  %a = f32[8,1] parameter(1)
+  %trig = f32[1] $0(%x)
+  %broadcast = f32[8,1] broadcast(%trig), dimensions={1}
+  ROOT %multiply = f32[8,1] multiply(%broadcast, %a)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnVerifiedModule(absl::Substitute(
+                           kModuleTemplate, HloOpcodeString(GetParam()))));
+
+  RunFusionAndCheckOpcodesWereFused(
+      module.get(), {HloOpcode::kMultiply, HloOpcode::kBroadcast, GetParam(),
+                     HloOpcode::kParameter, HloOpcode::kParameter});
+}
+
+TEST_P(TrigonometricOpcodeFusionTest, FusedIntoDynamicSliceInput) {
+  constexpr absl::string_view kModuleTemplate = R"(
+HloModule module
+
+ENTRY main {
+  %x = f32[64] parameter(0)
+  %start = s32[] parameter(1)
+  %trig = f32[64] $0(%x)
+  ROOT %slice = f32[4] dynamic-slice(%trig, %start), dynamic_slice_sizes={4}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnVerifiedModule(absl::Substitute(
+                           kModuleTemplate, HloOpcodeString(GetParam()))));
+
+  RunFusionAndCheckOpcodesWereFused(
+      module.get(), {HloOpcode::kDynamicSlice, GetParam(),
+                     HloOpcode::kParameter, HloOpcode::kParameter});
+}
+
+INSTANTIATE_TEST_SUITE_P(RealTrigonometric, TrigonometricOpcodeFusionTest,
+                         ::testing::Values(HloOpcode::kCos, HloOpcode::kSin,
+                                           HloOpcode::kTan),
+                         [](const ::testing::TestParamInfo<HloOpcode>& info) {
+                           return std::string(HloOpcodeString(info.param));
+                         });
 
 TEST_F(OpcodeFusionTest, DynamicSlice_Negate) {
   HloComputation::Builder builder(TestName());
