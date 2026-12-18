@@ -272,6 +272,416 @@ absl::Status ValidateLocalShardForHaloExchange(
   return absl::OkStatus();
 }
 
+// One contiguous slice of a source input shard contributing to an output shard
+// during multi-shard periodic wrap assembly.
+struct WrapPiece {
+  int64_t target_shard;   // Output shard ordinal along the wrap dimension.
+  int64_t target_offset;  // Start index within the output shard.
+  int64_t source_shard;   // Input shard ordinal along the wrap dimension.
+  int64_t source_start;   // Start index within the source input shard.
+  int64_t length;         // Positive number of elements in this piece.
+  int64_t round_index;  // Collective-permute round index, or negative if local.
+};
+
+// Result of one collective-permute round and the start index along the wrap
+// dimension of the slice sent from each source shard.
+struct CollectivePermuteRound {
+  HloInstruction* hlo;
+  int64_t source_start;
+};
+
+// Slices `input` along `dim` to `[start, limit)`.
+HloInstruction* SliceAlongDim(HloInstruction* input, int64_t dim, int64_t start,
+                              int64_t limit, SpmdBuilder* builder) {
+  if (start == 0 && limit == input->shape().dimensions(dim)) {
+    return input;
+  }
+  const int64_t rank = input->shape().dimensions().size();
+  Shape slice_shape = input->shape();
+  slice_shape.set_dimensions(dim, limit - start);
+  std::vector<int64_t> starts(rank, 0);
+  starts[dim] = start;
+  std::vector<int64_t> limits(input->shape().dimensions().begin(),
+                              input->shape().dimensions().end());
+  limits[dim] = limit;
+  return builder->AddInstruction(HloInstruction::CreateSlice(
+      slice_shape, input, starts, limits, std::vector<int64_t>(rank, 1)));
+}
+
+// Pads `input` along `dim` with `low` leading and `high` trailing elements of
+// `pad_value`.
+HloInstruction* PadAlongDim(HloInstruction* input, int64_t dim, int64_t low,
+                            int64_t high, HloInstruction* pad_value,
+                            SpmdBuilder* builder) {
+  if (low == 0 && high == 0) {
+    return input;
+  }
+  const int64_t rank = input->shape().dimensions().size();
+  PaddingConfig padding_config = MakeNoPaddingConfig(rank);
+  padding_config.mutable_dimensions(dim)->set_edge_padding_low(low);
+  padding_config.mutable_dimensions(dim)->set_edge_padding_high(high);
+  Shape padded_shape = input->shape();
+  padded_shape.set_dimensions(dim, padded_shape.dimensions(dim) + low + high);
+  return builder->AddInstruction(HloInstruction::CreatePad(
+      padded_shape, input, pad_value, padding_config));
+}
+
+// Assembles the local output shard of a periodic wrap along `dim` using
+// O(ceil(output_shard_size / input_shard_size)) collective-permute rounds and
+// shard-local selection. Supports multi-shard spans, non-divisible extents,
+// and trailing padding shards without global collectives.
+HloInstruction* EmitMultiShardWrapOnLocalShard(
+    HloInstruction* local_input, const Shape& pre_wrap_shape,
+    const Shape& post_wrap_shape, const HloSharding& element_sharding,
+    int64_t dim, int64_t left_amount, int64_t right_amount,
+    HloInstruction* partition_id,
+    const SPMDCollectiveOpsCreator& collective_ops_creator,
+    int64_t* next_channel_id, SpmdBuilder* builder) {
+  const int64_t full_pre_wrap_size = pre_wrap_shape.dimensions(dim);
+  const int64_t post_wrap_size = post_wrap_shape.dimensions(dim);
+  const int64_t input_shard_size = local_input->shape().dimensions(dim);
+  const int64_t shard_count = element_sharding.dimension(dim);
+  const int64_t output_shard_size =
+      MakePartitionedShape(post_wrap_shape, element_sharding).dimensions(dim);
+  const int64_t rank = pre_wrap_shape.dimensions().size();
+
+  if (shard_count == 1) {
+    std::vector<HloInstruction*> concat_operands;
+    if (left_amount > 0) {
+      concat_operands.push_back(SliceAlongDim(local_input, dim,
+                                              full_pre_wrap_size - left_amount,
+                                              full_pre_wrap_size, builder));
+    }
+    concat_operands.push_back(local_input);
+    if (right_amount > 0) {
+      concat_operands.push_back(
+          SliceAlongDim(local_input, dim, 0, right_amount, builder));
+    }
+    if (concat_operands.size() == 1) {
+      return concat_operands[0];
+    }
+    Shape output_shape = local_input->shape();
+    output_shape.set_dimensions(dim, output_shard_size);
+    return builder->AddInstruction(
+        HloInstruction::CreateConcatenate(output_shape, concat_operands, dim));
+  }
+
+  constexpr int64_t kLocalSource = -1;
+  constexpr int64_t kUnscheduledRemote = -2;
+
+  std::vector<std::vector<WrapPiece>> shard_pieces(shard_count);
+  std::vector<std::pair<int64_t, int64_t>> remote_pieces;
+  int64_t max_pieces = 0;
+
+  for (int64_t target_shard = 0; target_shard < shard_count; ++target_shard) {
+    const int64_t output_begin = target_shard * output_shard_size;
+    const int64_t output_end =
+        std::min(output_begin + output_shard_size, post_wrap_size);
+    int64_t output_index = output_begin;
+    while (output_index < output_end) {
+      int64_t pre_wrap_index = 0;
+      int64_t segment_limit = 0;
+      if (output_index < left_amount) {
+        pre_wrap_index = full_pre_wrap_size - left_amount + output_index;
+        segment_limit = std::min(output_end, left_amount);
+      } else if (output_index < left_amount + full_pre_wrap_size) {
+        pre_wrap_index = output_index - left_amount;
+        segment_limit = std::min(output_end, left_amount + full_pre_wrap_size);
+      } else {
+        pre_wrap_index = output_index - left_amount - full_pre_wrap_size;
+        segment_limit = output_end;
+      }
+      const int64_t source_shard = pre_wrap_index / input_shard_size;
+      const int64_t source_start =
+          pre_wrap_index - source_shard * input_shard_size;
+      const int64_t source_shard_end =
+          std::min((source_shard + 1) * input_shard_size, full_pre_wrap_size);
+      const int64_t piece_length = std::min(segment_limit - output_index,
+                                            source_shard_end - pre_wrap_index);
+      CHECK_GT(piece_length, 0);
+      const bool is_local = (source_shard == target_shard);
+      const int64_t piece_index = shard_pieces[target_shard].size();
+      shard_pieces[target_shard].push_back(WrapPiece{
+          /*target_shard=*/target_shard,
+          /*target_offset=*/output_index - output_begin,
+          /*source_shard=*/source_shard,
+          /*source_start=*/source_start,
+          /*length=*/piece_length,
+          /*round_index=*/is_local ? kLocalSource : kUnscheduledRemote,
+      });
+      if (!is_local) {
+        remote_pieces.emplace_back(target_shard, piece_index);
+      }
+      output_index += piece_length;
+    }
+    max_pieces =
+        std::max<int64_t>(max_pieces, shard_pieces[target_shard].size());
+  }
+  CHECK_GT(max_pieces, 0);
+
+  // Schedule largest remote pieces first so small boundary slices on opposite
+  // ends of a shard stay in separate narrow rounds instead of merging into a
+  // full-shard transfer.
+  absl::c_sort(remote_pieces, [&](const std::pair<int64_t, int64_t>& a,
+                                  const std::pair<int64_t, int64_t>& b) {
+    const WrapPiece& lhs = shard_pieces[a.first][a.second];
+    const WrapPiece& rhs = shard_pieces[b.first][b.second];
+    if (lhs.length != rhs.length) {
+      return lhs.length > rhs.length;
+    }
+    if (lhs.source_shard != rhs.source_shard) {
+      return lhs.source_shard < rhs.source_shard;
+    }
+    if (lhs.target_shard != rhs.target_shard) {
+      return lhs.target_shard < rhs.target_shard;
+    }
+    return lhs.target_offset < rhs.target_offset;
+  });
+
+  std::vector<CollectivePermuteRound> rounds;
+  if (!remote_pieces.empty()) {
+    hlo_sharding_util::GroupedSharding grouped =
+        hlo_sharding_util::GroupShardingOnAllDimsExcept(element_sharding,
+                                                        {dim});
+    const hlo_sharding_util::DeviceGroupTileAssignment& device_groups =
+        grouped.device_groups;
+
+    size_t remaining = remote_pieces.size();
+    std::vector<uint8_t> source_used(shard_count);
+    std::vector<uint8_t> target_used(shard_count);
+    while (remaining > 0) {
+      std::fill(source_used.begin(), source_used.end(), 0);
+      std::fill(target_used.begin(), target_used.end(), 0);
+      std::vector<std::pair<int64_t, int64_t>> source_target_pairs;
+      int64_t round_start = 0;
+      int64_t round_limit = 0;
+      bool has_seed = false;
+      const int64_t round_index = rounds.size();
+
+      for (const auto& [target_shard, piece_index] : remote_pieces) {
+        WrapPiece& piece = shard_pieces[target_shard][piece_index];
+        if (piece.round_index != kUnscheduledRemote) {
+          continue;
+        }
+        if (source_used[piece.source_shard] ||
+            target_used[piece.target_shard]) {
+          continue;
+        }
+        const int64_t piece_limit = piece.source_start + piece.length;
+        if (!has_seed) {
+          round_start = piece.source_start;
+          round_limit = piece_limit;
+          has_seed = true;
+        } else {
+          const int64_t new_start = std::min(round_start, piece.source_start);
+          const int64_t new_limit = std::max(round_limit, piece_limit);
+          if (new_limit - new_start > 2 * (round_limit - round_start)) {
+            continue;
+          }
+          round_start = new_start;
+          round_limit = new_limit;
+        }
+        source_used[piece.source_shard] = 1;
+        target_used[piece.target_shard] = 1;
+        piece.round_index = round_index;
+        source_target_pairs.emplace_back(piece.source_shard,
+                                         piece.target_shard);
+        --remaining;
+      }
+
+      CHECK(!source_target_pairs.empty());
+      std::vector<std::pair<int64_t, int64_t>> expanded_pairs;
+      expanded_pairs.reserve(source_target_pairs.size() *
+                             device_groups.num_groups());
+      for (int64_t group = 0; group < device_groups.num_groups(); ++group) {
+        for (const auto& [source_shard, target_shard] : source_target_pairs) {
+          expanded_pairs.emplace_back(device_groups(group, source_shard),
+                                      device_groups(group, target_shard));
+        }
+      }
+      absl::c_sort(expanded_pairs);
+      HloInstruction* slice_to_send =
+          SliceAlongDim(local_input, dim, round_start, round_limit, builder);
+      HloInstruction* received =
+          collective_ops_creator.create_collective_permute(
+              builder, slice_to_send, expanded_pairs, (*next_channel_id)++);
+      rounds.push_back(CollectivePermuteRound{received, round_start});
+    }
+  }
+
+  Shape single_element_per_device_shape = pre_wrap_shape;
+  single_element_per_device_shape.set_dimensions(dim, shard_count);
+  HloInstruction* shard_ordinal =
+      MakePartitionOffsets(single_element_per_device_shape, element_sharding,
+                           partition_id, builder, S32, {dim})[dim];
+
+  HloInstruction* zero_element =
+      builder->AddInstruction(HloInstruction::CreateConstant(
+          LiteralUtil::Zero(local_input->shape().element_type())));
+
+  auto piece_buffer_offset = [&](const WrapPiece& piece) {
+    const int64_t round_start = (piece.round_index == kLocalSource)
+                                    ? 0
+                                    : rounds[piece.round_index].source_start;
+    return piece.source_start - round_start;
+  };
+
+  auto lookup_int_table = [&](absl::Span<const int64_t> values,
+                              PrimitiveType type) -> HloInstruction* {
+    CHECK(!values.empty());
+    if (absl::c_all_of(
+            values, [&](int64_t value) { return value == values.front(); })) {
+      return builder->AddInstruction(HloInstruction::CreateConstant(
+          LiteralUtil::CreateR0(type, values.front())));
+    }
+    if (type == S64) {
+      return TableLookup<int64_t>(values, S64, shard_ordinal, builder);
+    }
+    std::vector<int32_t> values_s32(values.size());
+    for (size_t i = 0; i < values.size(); ++i) {
+      CHECK_GE(values[i], 0);
+      CHECK_LE(values[i], std::numeric_limits<int32_t>::max());
+      values_s32[i] = static_cast<int32_t>(values[i]);
+    }
+    return TableLookup<int32_t>(values_s32, S32, shard_ordinal, builder);
+  };
+
+  Shape output_shape = local_input->shape();
+  output_shape.set_dimensions(dim, output_shard_size);
+  const PrimitiveType index_type =
+      output_shard_size >= std::numeric_limits<int32_t>::max() ? S64 : S32;
+  HloInstruction* output_iota = nullptr;
+  if (max_pieces > 1) {
+    output_iota = builder->AddInstruction(HloInstruction::CreateIota(
+        ShapeUtil::ChangeElementType(output_shape, index_type), dim));
+  }
+
+  HloInstruction* result = nullptr;
+  for (int64_t slot = 0; slot < max_pieces; ++slot) {
+    constexpr int32_t kUnseenBuffer = -1;
+    std::vector<int32_t> source_to_unique(rounds.size() + 1, kUnseenBuffer);
+    std::vector<HloInstruction*> unique_buffers;
+    std::vector<int32_t> buffer_indices(shard_count, 0);
+    int64_t common_buffer_size = 0;
+    int64_t left_pad = 0;
+
+    for (int64_t shard = 0; shard < shard_count; ++shard) {
+      if (slot >= shard_pieces[shard].size()) {
+        continue;
+      }
+      const WrapPiece& piece = shard_pieces[shard][slot];
+      const int64_t source_key =
+          (piece.round_index == kLocalSource) ? 0 : (piece.round_index + 1);
+      if (source_to_unique[source_key] == kUnseenBuffer) {
+        HloInstruction* buffer = (piece.round_index == kLocalSource)
+                                     ? local_input
+                                     : rounds[piece.round_index].hlo;
+        source_to_unique[source_key] =
+            static_cast<int32_t>(unique_buffers.size());
+        unique_buffers.push_back(buffer);
+        common_buffer_size =
+            std::max(common_buffer_size, buffer->shape().dimensions(dim));
+      }
+      buffer_indices[shard] = source_to_unique[source_key];
+      left_pad =
+          std::max(left_pad, piece.target_offset - piece_buffer_offset(piece));
+    }
+    CHECK(!unique_buffers.empty());
+
+    for (HloInstruction*& buffer : unique_buffers) {
+      buffer = PadAlongDim(buffer, dim, /*low=*/0,
+                           common_buffer_size - buffer->shape().dimensions(dim),
+                           zero_element, builder);
+    }
+
+    HloInstruction* selected_buffer = unique_buffers[0];
+    if (unique_buffers.size() > 1) {
+      HloInstruction* selector =
+          TableLookup<int32_t>(buffer_indices, S32, shard_ordinal, builder);
+      const Shape predicate_shape =
+          ShapeUtil::ChangeElementType(selected_buffer->shape(), PRED);
+      for (size_t i = 1; i < unique_buffers.size(); ++i) {
+        HloInstruction* is_match =
+            builder->AddInstruction(HloInstruction::CreateCompare(
+                ShapeUtil::MakeScalarShape(PRED), selector,
+                CreateR0WithType(S32, static_cast<int32_t>(i), builder),
+                Comparison::Direction::kEq));
+        is_match = builder->AddInstruction(
+            HloInstruction::CreateBroadcast(predicate_shape, is_match, {}));
+        selected_buffer = builder->AddInstruction(HloInstruction::CreateTernary(
+            selected_buffer->shape(), HloOpcode::kSelect, is_match,
+            unique_buffers[i], selected_buffer));
+      }
+    }
+
+    std::vector<int64_t> slice_starts(shard_count, 0);
+    std::vector<int64_t> target_offsets(shard_count, output_shard_size);
+    int64_t max_slice_start = 0;
+    for (int64_t shard = 0; shard < shard_count; ++shard) {
+      if (slot >= shard_pieces[shard].size()) {
+        continue;
+      }
+      const WrapPiece& piece = shard_pieces[shard][slot];
+      const int64_t start =
+          left_pad + piece_buffer_offset(piece) - piece.target_offset;
+      CHECK_GE(start, 0);
+      slice_starts[shard] = start;
+      target_offsets[shard] = piece.target_offset;
+      max_slice_start = std::max(max_slice_start, start);
+    }
+
+    // Pad on the right so dynamic-slice never clamps any shard's start index.
+    const int64_t right_pad = std::max<int64_t>(
+        0,
+        output_shard_size + (max_slice_start - left_pad - common_buffer_size));
+    HloInstruction* padded_buffer = PadAlongDim(
+        selected_buffer, dim, left_pad, right_pad, zero_element, builder);
+
+    HloInstruction* aligned_slot = nullptr;
+    if (absl::c_all_of(slice_starts, [&](int64_t start) {
+          return start == slice_starts.front();
+        })) {
+      aligned_slot =
+          SliceAlongDim(padded_buffer, dim, slice_starts.front(),
+                        slice_starts.front() + output_shard_size, builder);
+    } else {
+      const int64_t padded_size = padded_buffer->shape().dimensions(dim);
+      const PrimitiveType slice_offset_type =
+          (padded_size >= std::numeric_limits<int32_t>::max() ||
+           output_shard_size >= std::numeric_limits<int32_t>::max())
+              ? S64
+              : S32;
+      HloInstruction* zero_offset =
+          builder->AddInstruction(HloInstruction::CreateConstant(
+              LiteralUtil::CreateR0(slice_offset_type, 0)));
+      std::vector<HloInstruction*> start_indices(rank, zero_offset);
+      start_indices[dim] = lookup_int_table(slice_starts, slice_offset_type);
+      std::vector<int64_t> slice_sizes(output_shape.dimensions().begin(),
+                                       output_shape.dimensions().end());
+      aligned_slot = builder->AddInstruction(HloInstruction::CreateDynamicSlice(
+          output_shape, padded_buffer, start_indices, slice_sizes));
+    }
+
+    if (slot == 0) {
+      result = aligned_slot;
+    } else {
+      HloInstruction* slot_offset =
+          lookup_int_table(target_offsets, index_type);
+      HloInstruction* slot_offset_broadcast =
+          builder->AddInstruction(HloInstruction::CreateBroadcast(
+              output_iota->shape(), slot_offset, {}));
+      HloInstruction* use_slot =
+          builder->AddInstruction(HloInstruction::CreateCompare(
+              ShapeUtil::ChangeElementType(output_shape, PRED), output_iota,
+              slot_offset_broadcast, Comparison::Direction::kGe));
+      result = builder->AddInstruction(HloInstruction::CreateTernary(
+          output_shape, HloOpcode::kSelect, use_slot, aligned_slot, result));
+    }
+  }
+
+  return result;
+}
+
 }  // namespace
 
 absl::Status SpmdPartitioningVisitor::HandleCustomCallTopK(
@@ -1348,27 +1758,26 @@ absl::StatusOr<HloInstruction*> SpmdPartitioningVisitor::EmitWrapOnLocalShard(
       << "Wrap amounts must be non-negative in SPMD wrap op";
   const int64_t full_pre_wrap_size = pre_wrap_shape.dimensions(dim);
   const int64_t shard_size = local_input->shape().dimensions(dim);
+  TF_RET_CHECK(left_amount <= full_pre_wrap_size &&
+               right_amount <= full_pre_wrap_size)
+      << "Wrap amounts must not exceed operand dimension size in SPMD wrap op";
   TF_RET_CHECK(left_amount <=
                    std::numeric_limits<int64_t>::max() - full_pre_wrap_size &&
                right_amount <= std::numeric_limits<int64_t>::max() -
                                    full_pre_wrap_size - left_amount)
       << "Wrap amounts overflow post-wrap size in SPMD wrap op";
-
-  const int64_t participating_shards =
-      CeilOfRatio(full_pre_wrap_size, shard_size);
+  if (left_amount == 0 && right_amount == 0) {
+    return local_input;
+  }
 
   const int64_t post_wrap_size =
       full_pre_wrap_size + left_amount + right_amount;
-  int64_t post_wrap_shard_size =
-      CeilOfRatio(post_wrap_size, participating_shards);
   Shape post_wrap_shape = pre_wrap_shape;
   post_wrap_shape.set_dimensions(dim, post_wrap_size);
-  TF_RET_CHECK(
-      post_wrap_shard_size ==
-      MakePartitionedShape(post_wrap_shape, element_sharding).dimensions(dim))
-      << "SPMD wrap op output shard size does not match output sharding";
-  int64_t max_start_index =
-      (post_wrap_shard_size - shard_size) * (participating_shards - 1);
+  const int64_t post_wrap_shard_size =
+      MakePartitionedShape(post_wrap_shape, element_sharding).dimensions(dim);
+  const int64_t participating_shards =
+      CeilOfRatio(full_pre_wrap_size, shard_size);
   const int64_t active_output_shards =
       CeilOfRatio(post_wrap_size, post_wrap_shard_size);
   const int64_t last_active_shard = active_output_shards - 1;
@@ -1387,6 +1796,30 @@ absl::StatusOr<HloInstruction*> SpmdPartitioningVisitor::EmitWrapOnLocalShard(
         right_halo_amount,
         post_wrap_size - (last_active_shard + 1) * shard_size - left_amount);
   }
+
+  const bool divisible_by_participating_shards =
+      full_pre_wrap_size % participating_shards == 0;
+  const int64_t max_single_hop_halo =
+      divisible_by_participating_shards
+          ? shard_size
+          : full_pre_wrap_size - (participating_shards - 1) * shard_size;
+  const bool fits_single_hop =
+      participating_shards > 1 &&
+      post_wrap_shard_size ==
+          CeilOfRatio(post_wrap_size, participating_shards) &&
+      left_amount <= max_single_hop_halo &&
+      right_halo_amount <= max_single_hop_halo &&
+      post_wrap_size < std::numeric_limits<int32_t>::max();
+  if (!fits_single_hop) {
+    PartitionedHlo::PartitioningState state = MakePartitioningState();
+    return EmitMultiShardWrapOnLocalShard(
+        local_input, pre_wrap_shape, post_wrap_shape, element_sharding, dim,
+        left_amount, right_amount, state.partition_id,
+        state.collective_ops_creator, next_channel_id_, &b_);
+  }
+
+  int64_t max_start_index =
+      (post_wrap_shard_size - shard_size) * (participating_shards - 1);
   ABSL_ASSIGN_OR_RETURN(
       auto super_shard_and_offset,
       ConstructHaloExchangeSuperShard(

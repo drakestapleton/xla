@@ -5662,24 +5662,187 @@ ENTRY entry {
   }
 }
 
-TEST_P(SpmdPartitioningTest, CustomCallWrapAcrossSeveralShardsFails) {
-  // Active shard 5 reads 5 elements past its operand shard, which is more than
-  // the 2 elements that its right neighbor holds.
-  absl::string_view hlo_string = R"hlo(
+TEST_P(SpmdPartitioningTest, CustomCallWrapMultiShardValues) {
+  struct Case {
+    absl::string_view name;
+    int64_t size;
+    int64_t num_shards;
+    int64_t left_amount;
+    int64_t right_amount;
+    bool two_dimensional;
+  };
+  static constexpr Case kCases[] = {
+      // Active shard 5 reads 5 elements past its 2-element operand shard.
+      {"1d_across_several_shards", 16, 8, 1, 1, false},
+      // Left amount exceeds the 1-element final shard.
+      {"1d_left_exceeds_final_shard", 13, 4, 2, 0, false},
+      // Trailing all-padding operand shard (participating_shards=4 < 5).
+      {"1d_trailing_padding_operand_shard", 12, 5, 1, 1, false},
+      // Non-divisible 1-element final shard wrapping right into shard 0.
+      {"1d_non_divisible_wrap_right", 5, 4, 0, 3, false},
+      // Non-divisible 1-element final shard wrapping across 3+ shards both
+      // ways.
+      {"1d_non_divisible_wrap_both", 5, 4, 3, 3, false},
+      {"1d_non_divisible_large_wrap", 13, 4, 5, 5, false},
+      // Full-extent wrap (L = N, R = N) and multi-piece (>= 3 pieces/shard).
+      {"1d_full_extent_wrap", 5, 3, 5, 5, false},
+      {"1d_three_pieces_per_shard", 10, 5, 5, 5, false},
+      // Zero wrap amounts.
+      {"1d_zero_wrap", 12, 4, 0, 0, false},
+      // 2D transposed sharding with multi-shard right halo (> shard_size).
+      {"2d_multi_shard_1_1", 192, 16, 1, 1, true},
+      {"2d_multi_shard_4_4", 128, 16, 4, 4, true},
+      // Unsharded wrap dimension on a tiled 2D tensor.
+      {"2d_unsharded_wrap_dim", 7, 1, 3, 2, true},
+  };
+  for (const Case& c : kCases) {
+    SCOPED_TRACE(c.name);
+    const int64_t wrapped_size = c.size + c.left_amount + c.right_amount;
+    std::string hlo;
+    std::string reference;
+    int64_t num_devices = 0;
+    if (c.two_dimensional) {
+      num_devices = 2 * c.num_shards;
+      const std::string sharding =
+          c.num_shards == 1 ? "{devices=[2,1]<=[2]}"
+                            : absl::Substitute("{devices=[2,$0]<=[$0,2]T(1,0)}",
+                                               c.num_shards);
+      hlo = absl::Substitute(
+          R"hlo(
 HloModule module
 
 ENTRY entry {
-  %param0 = f32[16] parameter(0), sharding={devices=[8]<=[8]}
-  ROOT %wrap = f32[18] custom-call(%param0),
+  %param0 = f32[4,$0] parameter(0), sharding=$1
+  ROOT %wrap = f32[4,$2] custom-call(%param0),
     custom_call_target="_SPMDInternalOp_Wrap",
-    backend_config="dimension=0,left_amount=1,right_amount=1",
-    sharding={devices=[8]<=[8]}
-})hlo";
+    backend_config="dimension=1,left_amount=$3,right_amount=$4",
+    sharding=$1
+})hlo",
+          c.size, sharding, wrapped_size, c.left_amount, c.right_amount);
+      reference = absl::Substitute(
+          R"hlo(
+HloModule module
 
-  EXPECT_THAT(PartitionComputation(hlo_string, /*num_devices=*/8),
-              absl_testing::StatusIs(
-                  absl::StatusCode::kInternal,
-                  HasSubstr("Right amount must be entirely within a shard")));
+ENTRY entry {
+  %param0 = f32[4,$0] parameter(0)
+  %left = f32[4,$1] slice(%param0), slice={[0:4], [$2:$0]}
+  %right = f32[4,$3] slice(%param0), slice={[0:4], [0:$3]}
+  ROOT %wrap = f32[4,$4] concatenate(%left, %param0, %right), dimensions={1}
+})hlo",
+          c.size, c.left_amount, c.size - c.left_amount, c.right_amount,
+          wrapped_size);
+    } else {
+      num_devices = c.num_shards;
+      hlo = absl::Substitute(
+          R"hlo(
+HloModule module
+
+ENTRY entry {
+  %param0 = f32[$0] parameter(0), sharding={devices=[$1]<=[$1]}
+  ROOT %wrap = f32[$2] custom-call(%param0),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=0,left_amount=$3,right_amount=$4",
+    sharding={devices=[$1]<=[$1]}
+})hlo",
+          c.size, c.num_shards, wrapped_size, c.left_amount, c.right_amount);
+      reference = absl::Substitute(
+          R"hlo(
+HloModule module
+
+ENTRY entry {
+  %param0 = f32[$0] parameter(0)
+  %left = f32[$1] slice(%param0), slice={[$2:$0]}
+  %right = f32[$3] slice(%param0), slice={[0:$3]}
+  ROOT %wrap = f32[$4] concatenate(%left, %param0, %right), dimensions={0}
+})hlo",
+          c.size, c.left_amount, c.size - c.left_amount, c.right_amount,
+          wrapped_size);
+    }
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionAndCheckValues(hlo, num_devices, reference));
+    EXPECT_EQ(FindInstruction(module.get(), HloOpcode::kAllReduce), nullptr);
+    EXPECT_EQ(FindInstruction(module.get(), HloOpcode::kAllGather), nullptr);
+    EXPECT_EQ(FindInstruction(module.get(), HloOpcode::kAllToAll), nullptr);
+    if (c.num_shards == 1 || (c.left_amount == 0 && c.right_amount == 0)) {
+      EXPECT_EQ(FindInstruction(module.get(), HloOpcode::kCollectivePermute),
+                nullptr);
+    } else {
+      EXPECT_NE(FindInstruction(module.get(), HloOpcode::kCollectivePermute),
+                nullptr);
+    }
+  }
+}
+
+TEST_P(SpmdPartitioningTest, CustomCallWrapMultiShardPartiallyReplicated3D) {
+  absl::string_view hlo = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %param0 = f32[2,11,3] parameter(0),
+    sharding={devices=[2,4,1,2]<=[16] last_tile_dim_replicate}
+  ROOT %wrap = f32[2,17,3] custom-call(%param0),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=1,left_amount=3,right_amount=3",
+    sharding={devices=[2,4,1,2]<=[16] last_tile_dim_replicate}
+})hlo";
+  absl::string_view reference = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %param0 = f32[2,11,3] parameter(0)
+  %left = f32[2,3,3] slice(%param0), slice={[0:2], [8:11], [0:3]}
+  %right = f32[2,3,3] slice(%param0), slice={[0:2], [0:3], [0:3]}
+  ROOT %wrap = f32[2,17,3] concatenate(%left, %param0, %right), dimensions={1}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> module,
+      PartitionAndCheckValues(hlo, /*num_devices=*/16, reference));
+  EXPECT_EQ(FindInstruction(module.get(), HloOpcode::kAllReduce), nullptr);
+  EXPECT_EQ(FindInstruction(module.get(), HloOpcode::kAllGather), nullptr);
+  EXPECT_EQ(FindInstruction(module.get(), HloOpcode::kAllToAll), nullptr);
+  EXPECT_NE(FindInstruction(module.get(), HloOpcode::kCollectivePermute),
+            nullptr);
+}
+
+TEST_P(SpmdPartitioningTest, CustomCallWrapMultiShardInNarrowBoundaryDus) {
+  absl::string_view hlo = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %dst = f32[2,16,18] parameter(0), sharding={devices=[1,2,8]<=[8,2]T(1,0)}
+  %src = f32[2,16,16] parameter(1), sharding={devices=[1,2,8]<=[8,2]T(1,0)}
+  %sl = f32[2,2,16] slice(%src), slice={[0:2], [14:16], [0:16]},
+    sharding={devices=[1,2,8]<=[8,2]T(1,0)}
+  %wrap = f32[2,2,18] custom-call(%sl),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=2,left_amount=1,right_amount=1",
+    sharding={devices=[1,2,8]<=[8,2]T(1,0)}
+  %c0 = s32[] constant(0)
+  ROOT %dus = f32[2,16,18] dynamic-update-slice(%dst, %wrap, %c0, %c0, %c0),
+    sharding={devices=[1,2,8]<=[8,2]T(1,0)}
+})hlo";
+  absl::string_view reference = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %dst = f32[2,16,18] parameter(0)
+  %src = f32[2,16,16] parameter(1)
+  %sl = f32[2,2,16] slice(%src), slice={[0:2], [14:16], [0:16]}
+  %left = f32[2,2,1] slice(%sl), slice={[0:2], [0:2], [15:16]}
+  %right = f32[2,2,1] slice(%sl), slice={[0:2], [0:2], [0:1]}
+  %wrap = f32[2,2,18] concatenate(%left, %sl, %right), dimensions={2}
+  %c0 = s32[] constant(0)
+  ROOT %dus = f32[2,16,18] dynamic-update-slice(%dst, %wrap, %c0, %c0, %c0)
+})hlo";
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> module,
+      PartitionAndCheckValues(hlo, /*num_devices=*/16, reference,
+                              /*enable_enzyme_opt=*/true));
+  EXPECT_EQ(FindInstruction(module.get(), HloOpcode::kAllReduce), nullptr);
+  EXPECT_EQ(FindInstruction(module.get(), HloOpcode::kAllGather), nullptr);
+  EXPECT_EQ(FindInstruction(module.get(), HloOpcode::kAllToAll), nullptr);
+  EXPECT_NE(FindInstruction(module.get(), HloOpcode::kCollectivePermute),
+            nullptr);
 }
 
 TEST_P(SpmdPartitioningTest, CustomCallWrapWithInvalidConfigFails) {
@@ -5714,18 +5877,6 @@ ENTRY entry {
     sharding={devices=[4]<=[4]}
 })hlo",
        4, "Wrap amounts must be non-negative"},
-      {"TrailingPaddingOperandShard",
-       R"hlo(
-HloModule module
-
-ENTRY entry {
-  %param0 = f32[12] parameter(0), sharding={devices=[5]<=[5]}
-  ROOT %wrap = f32[14] custom-call(%param0),
-    custom_call_target="_SPMDInternalOp_Wrap",
-    backend_config="dimension=0,left_amount=1,right_amount=1",
-    sharding={devices=[5]<=[5]}
-})hlo",
-       5, "output shard size does not match output sharding"},
       {"MismatchedSharding",
        R"hlo(
 HloModule module
@@ -5738,18 +5889,30 @@ ENTRY entry {
     sharding={replicated}
 })hlo",
        4, "input and output shardings must match"},
-      {"LeftAmountExceedsFinalShard",
+      {"LeftAmountExceedsExtent",
        R"hlo(
 HloModule module
 
 ENTRY entry {
-  %param0 = f32[13] parameter(0), sharding={devices=[4]<=[4]}
-  ROOT %wrap = f32[15] custom-call(%param0),
+  %param0 = f32[12] parameter(0), sharding={devices=[4]<=[4]}
+  ROOT %wrap = f32[25] custom-call(%param0),
     custom_call_target="_SPMDInternalOp_Wrap",
-    backend_config="dimension=0,left_amount=2,right_amount=0",
+    backend_config="dimension=0,left_amount=13,right_amount=0",
     sharding={devices=[4]<=[4]}
 })hlo",
-       4, "Left amount must be entirely within final shard"},
+       4, "Wrap amounts must not exceed operand dimension size"},
+      {"RightAmountExceedsExtent",
+       R"hlo(
+HloModule module
+
+ENTRY entry {
+  %param0 = f32[12] parameter(0), sharding={devices=[4]<=[4]}
+  ROOT %wrap = f32[25] custom-call(%param0),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=0,left_amount=0,right_amount=13",
+    sharding={devices=[4]<=[4]}
+})hlo",
+       4, "Wrap amounts must not exceed operand dimension size"},
   };
   for (const Case& c : kCases) {
     SCOPED_TRACE(c.name);
